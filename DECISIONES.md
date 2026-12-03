@@ -6,7 +6,14 @@
 
 | # | Supuesto | Motivo |
 |---|---|---|
-| 1 | | |
+| 1 | Los cortes de ventas son **acumulados** del día y `fecha_actualizacion` es confiable como versión del registro en el origen | Es lo que dice el enunciado; el upsert con guarda depende de eso |
+| 2 | La fecha de negocio de una venta es `fecha_hora` (no la fecha del corte ni la de carga) | Las ventas tardías deben contar en el día en que ocurrieron |
+| 3 | El surtido esperado de un snapshot de inventario es el del último día cerrado (hoy 1,080 combinaciones tienda × artículo) | Es constante los 365 días del histórico; las banderas `activa_modelo × en_modelo` (770) no lo describen |
+| 4 | El último snapshot completo del día representa su cierre | No hay un snapshot "de cierre" explícito; el cierre corre a las 23:45 |
+| 5 | Existencias negativas son errores del origen, no un estado real | No se puede tener menos de cero unidades; se conservan para reclamar al origen |
+| 6 | El costo de una venta / snapshot que trae el hecho es el de la versión vigente en ese momento | Los hechos traen `costo_total` / `costo_promedio`; la dim solo se usa si falta |
+| 7 | El dashboard filtra con la jerarquía **actual** de tiendas y artículos | Decisión de producto para la capa de KPIs |
+| 8 | Zona horaria de operación: America/Guatemala | Schedules y defaults de `fecha`/`corte`/`hora` |
 
 ## 2. Decisiones técnicas
 
@@ -106,3 +113,9 @@ Las tres que el evaluador va a buscar sí o sí:
 |---|---|---|
 | 1 | Devoluciones excluidas de los KPIs (solo cuentan CONFIRMADAS); deberían restar de la venta neta | Agregar a `mv_ventas_mes` medidas aditivas de devolución (unidades, venta, costo) imputadas al mes de la devolución, y definir venta neta = confirmadas − devoluciones en `vw_kpi_base` |
 | 2 | Un valor no numérico en existencia o costo hace fallar el flujo completo (`a_decimal` lanza excepción en el transformer) en lugar de rechazar la fila | Convertir de forma tolerante en `InventarioTransformer` (dejar `None` + marca) para que la regla `existencia_informada` lo mande a cuarentena |
+| 3 | Sin cierre previo (primer día), la completitud de un snapshot no se verifica: se acepta con advertencia | Mantener un surtido explícito (tabla de surtido tienda × artículo alimentada por el negocio) en vez de inferirlo del último cierre |
+| 4 | El registro EXITO → DEGRADADA del snapshot intradía no es atómico (`Pipeline.run` cierra EXITO y luego se actualiza) | Permitir que `Pipeline` reciba el estado final (hook post-carga dentro de la misma transacción de cierre de ejecución) |
+| 5 | El refresco de KPIs recalcula las MVs completas en cada corte | A mayor volumen: particionar por mes o tablas agregadas que recalculen solo el mes afectado (y el anterior, por ventas tardías) |
+| 6 | Alertas: se exponen (estado `Failed` / `Degradada` en Prefect, FALLO/DEGRADADA en `etl.ejecucion`) pero no se configuró el canal | Automation de Prefect sobre esos estados → correo/Slack del equipo de datos |
+| 7 | `CHECK origen <> destino` en instrucciones compara SK; dos versiones SCD2 de la misma tienda tendrían SK distintos | Validar por código en la app (el modelo usa siempre la versión vigente de ambas) o con un trigger |
+| 8 | Prefect 3.0.0 + dependencias actuales: se fijó `pydantic==2.9.2`; el servidor efímero local falla con la fastapi instalada | Subir a una versión de Prefect 3.x más reciente y fijar el lock de dependencias completo |
