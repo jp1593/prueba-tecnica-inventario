@@ -4,25 +4,65 @@
 
 ## 1. Instrucciones y su auditoría (sección 6)
 
+DDL al final de `sql/05_ddl_app.sql`; modelo en `docs/modelo.dbml`, sección 6.
+
 ### 1.1 Tablas que agregué
 
 | Tabla | Grano | Llaves | Justificación |
 |---|---|---|---|
-| | | | |
+| `app.corrida_modelo` | Una ejecución del modelo | PK `id_corrida`; UNIQUE parcial `(es_vigente) WHERE es_vigente` | Distingue a qué corrida pertenece cada instrucción y cuál es la vigente |
+| `app.instruccion` | corrida × origen × destino × artículo | PK `id_instruccion`; UNIQUE `(id_corrida, sk_tienda_origen, sk_tienda_destino, sk_articulo)`; FKs a corrida y dims | La propuesta del modelo (inmutable) y su valor actual (editable) en la misma fila |
+| `app.instruccion_auditoria` | Un campo modificado en un UPDATE | PK `id_auditoria`; FKs a instrucción y `app.usuario` | Qué campo cambió, valor anterior y nuevo, quién y cuándo |
+| `app.vw_instruccion_desviacion` (vista) | Instrucción | — | Propuesta vs actual: delta absoluto y %, para el indicador de confianza |
+
+Funciones y triggers:
+- `app.publicar_corrida(id)`: cambia la corrida vigente.
+- `tg_instruccion_antes_update`: hace cumplir la inmutabilidad, exige el usuario y valida las transiciones de estado.
+- `tg_instruccion_auditar`: escribe la auditoría.
 
 ### 1.2 Decisiones
 
-- **¿Auditoría por campo o por versión completa de la instrucción?** ¿Qué gana y qué pierde tu opción?
-- **¿Cómo conservas la propuesta original del modelo** cuando un humano edita la instrucción?
-- **¿Las instrucciones referencian la llave surrogada o la natural** de artículo y tienda? ¿Qué pasa cuando la dimensión versiona?
-- **¿Cómo garantizas una sola corrida vigente a la vez?**
-- **¿Qué restricciones pusiste a nivel de base de datos** (estados válidos, origen distinto de destino, unidades positivas) y qué dejaste a la aplicación?
+- **Auditoría por campo, no por versión completa.** Una fila por atributo editable que cambió (`unidades_actuales`, `comentario_actual`, `estado`).
+  - *Gana:* responde directo "qué se modificó, de cuánto a cuánto, quién y cuándo", con un `WHERE campo = ...`, sin comparar versiones consecutivas. Además no guarda copias de campos que no cambiaron.
+  - *Pierde:* reconstruir la instrucción completa en un instante requiere recorrer la auditoría. Los valores se guardan como `TEXT`, sin tipo. Ninguna de las dos cosas se necesita para el requisito: el estado actual está en la fila y la propuesta original en columnas propias.
+- **La propuesta original no se pierde:** vive en `unidades_propuestas` y `comentario_propuesto`, que un trigger hace inmutables. La edición humana va en `unidades_actuales` y `comentario_actual`. "¿Cuánto se desvió el humano del modelo?" es una resta en la misma fila (`app.vw_instruccion_desviacion`): no hay que reconstruir la propuesta desde la auditoría.
+- **SK, no llave natural.** La instrucción guarda los `sk_` de tiendas y artículo, es decir, la versión SCD2 vigente cuando el modelo generó la instrucción. Así queda fijo el contexto con el que decidió (costo, categoría, si la tienda estaba activa en el modelo). Si la dimensión versiona después, la instrucción sigue apuntando a la versión con la que se decidió. El código natural se obtiene vía la dim (la vista ya lo expone), y para la jerarquía actual basta con unir por código con la versión vigente.
+- **Una sola corrida vigente:** lo garantiza el `UNIQUE INDEX ... (es_vigente) WHERE es_vigente`. Una segunda fila con `es_vigente = true` viola la unicidad. Publicar (`app.publicar_corrida`) apaga la vigente y enciende la nueva en una transacción. Un CHECK impide que sea vigente una corrida que no está COMPLETADA.
+- **Qué restringe la base de datos:**
+  - FKs a corrida, dims y usuario.
+  - CHECKs: unidades > 0, `sk_tienda_origen <> sk_tienda_destino`, dominio de estados de instrucción y corrida.
+  - Unicidad de la instrucción por corrida.
+  - Inmutabilidad de la propuesta y de sus llaves, por trigger.
+  - Transiciones de estado válidas, por trigger: PROPUESTA → EDITADA/APROBADA/DESCARTADA; EDITADA → APROBADA/DESCARTADA; APROBADA → EJECUTADA/DESCARTADA. DESCARTADA y EJECUTADA son terminales. Editar unidades o comentario pasa la instrucción a EDITADA y marca `fue_editada`.
+  - La auditoría la escribe un trigger, para que ninguna aplicación (ni un `UPDATE` manual) se la salte. El usuario llega por `SET LOCAL app.id_usuario`; si no viene, el UPDATE falla.
+- **Qué queda en la aplicación:**
+  - Permisos por módulo: quién puede EDITAR en INSTRUCCIONES (sección 5).
+  - Validar el stock disponible en el origen antes de aprobar.
+  - Que origen y destino sean tiendas o CEDIS habilitados para transferir.
+  - Que el `CHECK origen <> destino` compare códigos y no solo SK: dos versiones de la misma tienda tienen SK distintos, aunque el modelo siempre usa la vigente de ambas.
+  - La UX de edición y aprobación.
 
 ### 1.3 Consulta de comprobación
 
 ```sql
 -- ¿Cuáles instrucciones fueron alteradas por un humano el mes pasado
 -- y en qué magnitud respecto a lo que propuso el modelo?
+SELECT d.id_instruccion, d.version_modelo, d.codigo_tienda_origen,
+       d.codigo_tienda_destino, d.codigo_articulo,
+       d.unidades_propuestas, d.unidades_actuales,
+       d.delta_unidades, d.delta_pct, d.comentario_cambiado
+  FROM app.vw_instruccion_desviacion d
+ WHERE d.fue_editada
+   AND d.ultima_edicion >= date_trunc('month', now()) - INTERVAL '1 month'
+   AND d.ultima_edicion <  date_trunc('month', now())
+ ORDER BY abs(d.delta_pct) DESC;
+
+-- Quién cambió qué (detalle por campo)
+SELECT a.id_instruccion, a.campo, a.valor_anterior, a.valor_nuevo,
+       u.usuario, a.fecha_hora
+  FROM app.instruccion_auditoria a
+  JOIN app.usuario u USING (id_usuario)
+ ORDER BY a.fecha_hora DESC;
 ```
 
 ## 2. Capa de consumo de KPIs (sección 7)
