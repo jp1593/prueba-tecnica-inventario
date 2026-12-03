@@ -130,18 +130,34 @@ class SnapshotLoader(BaseLoader):
         return len(filas)
 
 
+def deduplicar_por_version(
+    records: Iterable[dict], key: Sequence[str], update_column: str
+) -> list[dict]:
+    """Una fila por llave: la de mayor `update_column` (empate: la última vista).
+
+    Postgres rechaza un INSERT ... ON CONFLICT DO UPDATE que toca la misma llave
+    dos veces, y además el lote debe traer la versión más reciente, no la última
+    que aparezca en el archivo.
+    """
+    elegidos: dict[tuple, dict] = {}
+    for r in records:
+        k = tuple(r.get(c) for c in key)
+        actual = elegidos.get(k)
+        if actual is None or r.get(update_column) >= actual.get(update_column):
+            elegidos[k] = r
+    return list(elegidos.values())
+
+
 class UpsertLoader(BaseLoader):
-    """Carga incremental con resolución de conflictos. TODO — a implementar.
+    """Carga incremental con resolución de conflictos.
 
-    Requisitos:
-      · ON CONFLICT sobre la llave natural.
-      · El UPDATE debe aplicarse solo si la fecha_actualizacion entrante es
-        mayor o igual a la almacenada (cláusula WHERE en el DO UPDATE).
-      · Debe devolver la cantidad de filas realmente afectadas.
-
-    Pista: `FullOnceLoader` ya arma el INSERT; aquí cambia la cláusula de
-    conflicto. Revisa cómo se comporta `executemany` cuando el mismo lote trae
-    la llave repetida.
+      · ON CONFLICT sobre la llave natural -> DO UPDATE de todas las columnas
+        no-llave, solo si la fecha_actualizacion entrante es >= la almacenada.
+        Reprocesar un corte viejo nunca pisa una versión más nueva.
+      · El lote se deduplica antes por llave quedándose con la versión más
+        reciente.
+      · Devuelve las filas realmente insertadas/actualizadas (las bloqueadas
+        por la guarda no cuentan).
     """
 
     def __init__(
@@ -156,4 +172,33 @@ class UpsertLoader(BaseLoader):
         self.update_column = update_column
 
     def load(self, records: Iterable[dict]) -> int:
-        raise NotImplementedError("TODO: implementar")
+        lote = deduplicar_por_version(records, self.natural_key, self.update_column)
+        filas = [tuple(r.get(c) for c in self.columns) for r in lote]
+        if not filas:
+            return 0
+
+        cols = ", ".join(self.columns)
+        placeholders = ", ".join(["%s"] * len(self.columns))
+        conflicto = ", ".join(self.natural_key)
+        sets = ", ".join(
+            f"{c} = EXCLUDED.{c}" for c in self.columns if c not in self.natural_key
+        )
+        sql = (
+            f"INSERT INTO {self.target} ({cols}) VALUES ({placeholders}) "  # noqa: S608
+            f"ON CONFLICT ({conflicto}) DO UPDATE SET {sets} "
+            f"WHERE EXCLUDED.{self.update_column} >= {self.target}.{self.update_column}"
+        )
+
+        afectadas = 0
+        with connection() as conn:
+            with conn.cursor() as cur:
+                for i in range(0, len(filas), 5000):
+                    cur.executemany(sql, filas[i : i + 5000])
+                    afectadas += max(cur.rowcount, 0)
+            conn.commit()
+
+        logger.info(
+            "%s: %s filas en el lote (deduplicado), %s afectadas",
+            self.target, len(filas), afectadas,
+        )
+        return afectadas
