@@ -7,7 +7,7 @@ manejo de estados y devoluciones).
 """
 from __future__ import annotations
 
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Sequence
 
 from src.transformers.base import BaseTransformer
 from src.transformers.cleaners import (
@@ -71,3 +71,46 @@ class Deduplicate(BaseTransformer):
             k = tuple(r.get(c) for c in self.key)
             vistos[k] = r
         yield from vistos.values()
+
+
+def deduplicar_por_version(
+    records: Iterable[dict], key: Sequence[str], update_column: str
+) -> list[dict]:
+    """Una fila por llave: la de mayor `update_column` (empate o nulo: la última vista).
+
+    Postgres rechaza un INSERT ... ON CONFLICT DO UPDATE que toca la misma llave
+    dos veces, y además el lote debe traer la versión más reciente, no la última
+    que aparezca en el archivo.
+    """
+    elegidos: dict[tuple, dict] = {}
+    for r in records:
+        k = tuple(r.get(c) for c in key)
+        actual = elegidos.get(k)
+        if actual is None or _no_menor(r.get(update_column), actual.get(update_column)):
+            elegidos[k] = r
+    return list(elegidos.values())
+
+
+def _no_menor(nuevo, actual) -> bool:
+    if nuevo is None or actual is None:
+        return actual is None or nuevo is not None
+    return nuevo >= actual
+
+
+class DeduplicarPorVersion(BaseTransformer):
+    """Deduplica por llave conservando la mayor `update_column`.
+
+    Deja en `removidos` cuántos registros descartó la última ejecución (para
+    métricas del snapshot).
+    """
+
+    def __init__(self, key: Sequence[str], update_column: str = "fecha_actualizacion") -> None:
+        self.key = list(key)
+        self.update_column = update_column
+        self.removidos = 0
+
+    def transform(self, records: Iterable[dict]) -> Iterator[dict]:
+        entrada = list(records)
+        salida = deduplicar_por_version(entrada, self.key, self.update_column)
+        self.removidos = len(entrada) - len(salida)
+        yield from salida

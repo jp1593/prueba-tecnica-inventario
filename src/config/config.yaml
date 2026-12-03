@@ -77,7 +77,7 @@ sources:
   fct_inventario_intradia:
     extractor: csv
     path_pattern: "data/inventario/intradia/inventario_{fecha_archivo}_{hora}.csv"
-    load_mode: upsert               # snapshot cada 30 minutos
+    load_mode: snapshot             # cada 30 min; reemplaza (fecha, hora) completo
     target: core.fct_inventario_intradia
     natural_key: [fecha_snapshot, hora_snapshot, codigo_tienda, codigo_articulo]
 

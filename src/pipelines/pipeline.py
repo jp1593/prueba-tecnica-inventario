@@ -37,6 +37,7 @@ class Pipeline:
 
     def run(self) -> dict:
         id_ejecucion = iniciar_ejecucion(self.nombre, {**self.parametros, "origen": self.extractor.origen})
+        self.id_ejecucion = id_ejecucion  # para pasos posteriores (p. ej. marcar DEGRADADA)
         metricas = {"leidas": 0, "cargadas": 0, "rechazadas": 0}
         try:
             crudos = list(self.extractor.extract())

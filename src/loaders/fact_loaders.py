@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Iterable, Sequence
 
 from src.loaders.base import BaseLoader
+from src.transformers.generic import deduplicar_por_version
 from src.utils.db import connection
 from src.utils.logger import get_logger
 
@@ -128,24 +129,6 @@ class SnapshotLoader(BaseLoader):
             self.target, alcance, borradas, len(filas),
         )
         return len(filas)
-
-
-def deduplicar_por_version(
-    records: Iterable[dict], key: Sequence[str], update_column: str
-) -> list[dict]:
-    """Una fila por llave: la de mayor `update_column` (empate: la última vista).
-
-    Postgres rechaza un INSERT ... ON CONFLICT DO UPDATE que toca la misma llave
-    dos veces, y además el lote debe traer la versión más reciente, no la última
-    que aparezca en el archivo.
-    """
-    elegidos: dict[tuple, dict] = {}
-    for r in records:
-        k = tuple(r.get(c) for c in key)
-        actual = elegidos.get(k)
-        if actual is None or r.get(update_column) >= actual.get(update_column):
-            elegidos[k] = r
-    return list(elegidos.values())
 
 
 class UpsertLoader(BaseLoader):
