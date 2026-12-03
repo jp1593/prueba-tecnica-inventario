@@ -16,12 +16,75 @@ Enunciado y criterios de evaluación: [`ENUNCIADO.md`](ENUNCIADO.md). Esfuerzo e
 | `Pipeline` con registro en `etl.ejecucion`, rechazos y métricas | ✅ Entregado |
 | Reglas de calidad de ventas | ✅ Entregado |
 | Docker Compose de PostgreSQL, ETL y Prefect (servidor + worker) con `flujo_catalogos` desplegado | ✅ Entregado |
-| **`UpsertLoader` + `ventas_intradia`** | ⬜ Tu entregable |
-| **`inventario_intradia` + `cerrar_inventario_dia` + `REGLAS_INVENTARIO`** | ⬜ Tu entregable |
-| **Flujos y schedules de ventas, inventario y cierre** | ⬜ Tu entregable |
-| **Sección 6 del modelo: instrucciones y auditoría de ediciones** | ⬜ Tu entregable |
-| **Sección 7 del modelo: arquitectura completa de la capa de KPIs** | ⬜ Tu entregable |
-| **2 pruebas unitarias** | ⬜ Tu entregable |
+| **`UpsertLoader` + `ventas_intradia`** | ✅ Agregado |
+| **`inventario_intradia` + `cerrar_inventario_dia` + `REGLAS_INVENTARIO`** | ✅ Agregado |
+| **Flujos y schedules de ventas, inventario y cierre** | ✅ Agregado |
+| **Sección 6 del modelo: instrucciones y auditoría de ediciones** | ✅ Agregado |
+| **Sección 7 del modelo: arquitectura completa de la capa de KPIs** | ✅ Agregado |
+| **2 pruebas unitarias** | ✅ Agregado |
+
+## Lo que agregué
+
+Resumen de lo entregado y dónde está:
+
+| Qué | Dónde | Detalle |
+|---|---|---|
+| Ventas intradía (upsert con guarda por `fecha_actualizacion`) | `src/loaders/fact_loaders.py`, `src/pipelines/ventas.py` | `DECISIONES.md` › Ventas intradía |
+| Inventario intradía, control de completitud y cierre diario | `src/pipelines/inventario.py`, `src/quality/rules.py`, `etl.snapshot_inventario` | `DECISIONES.md` › Inventario intradía y cierre |
+| Instrucciones + auditoría por campo (sección 6) | `sql/05_ddl_app.sql` | `docs/MODELO.md` § 1 |
+| Capa de KPIs (sección 7) | `sql/06_analytics.sql` | `docs/MODELO.md` § 2, `docs/KPIS.md` |
+| Orquestación (ventas, inventario, cierre) | `orchestration/` | `docs/ORQUESTACION.md` |
+| Pruebas | `tests/test_ventas_intradia.py` | dedupe del lote (unitaria) e idempotencia (contra postgres) |
+
+### Ejecutar de punta a punta
+
+```bash
+# 1. entorno (requirements fija pydantic==2.9.2: prefect 3.0.0 no importa con >= 2.10)
+cp .env.example .env
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export DB="postgresql://etl_user:cambiame@localhost:5432/inventario_db"
+
+# 2. base: 01-03 se aplican solos al crear el volumen; 05 a mano
+docker compose up -d postgres
+psql "$DB" -f sql/05_ddl_app.sql
+
+# 3. dimensiones e históricos (pasos 3 y 4 de abajo)
+python main.py dim-articulo --fecha-archivo 20260301 && python main.py dim-tienda --fecha-archivo 20260301
+python main.py dim-articulo --fecha-archivo 20260302 && python main.py dim-tienda --fecha-archivo 20260302
+for a in 2023 2024 2025 2026; do python main.py ventas-historico --anio $a; done
+for m in 202503 202504 202505 202506 202507 202508 202509 202510 202511 202512 202601 202602 202603; do
+  python main.py inventario-historico --periodo $m; done
+
+# 4. capa de KPIs (después de cargar datos; re-ejecutable)
+psql "$DB" -f sql/06_analytics.sql
+
+# 5. intradía y cierre
+for c in 0800 1400 2000; do python main.py ventas-intradia --fecha 2026-03-02 --corte $c; done
+for h in 0600 0630 0700 0730 0800 0830 0900; do python main.py inventario-intradia --fecha 2026-03-02 --hora $h; done
+python main.py cerrar-inventario --fecha 2026-03-02        # ya refresca los KPIs
+
+# 6. refrescar KPIs a mano (p. ej. después de cargar ventas)
+psql "$DB" -c "SELECT analytics.refrescar_kpis();"
+
+# 7. pruebas (la de idempotencia usa el postgres de arriba; sin él se omite)
+python -m pytest -q
+python -m pytest -q -m "not db"     # solo unitarias
+
+# 8. orquestador
+docker compose -f docker-compose.yml -f docker-compose.prefect.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.prefect.yml \
+    exec prefect-worker prefect deploy --all      # UI en http://localhost:4200
+```
+
+> **Base creada antes de estos cambios:** `sql/02_ddl_core.sql` ahora agrega `etl.snapshot_inventario` y el estado `DEGRADADA` en `etl.ejecucion`, pero el entrypoint de postgres solo lo aplica sobre un volumen nuevo. En una base existente:
+> ```sql
+> ALTER TABLE etl.ejecucion DROP CONSTRAINT ejecucion_estado_check;
+> ALTER TABLE etl.ejecucion ADD CONSTRAINT ejecucion_estado_check
+>     CHECK (estado IN ('EN_CURSO', 'EXITO', 'DEGRADADA', 'FALLO'));
+> -- y el CREATE TABLE etl.snapshot_inventario de sql/02_ddl_core.sql
+> ```
+> o recrear el volumen: `docker compose down -v && docker compose up -d postgres`.
 
 ## Estructura
 

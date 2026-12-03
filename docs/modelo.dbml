@@ -298,7 +298,8 @@ Table app.usuario_modulo_permiso {
 }
 
 // ============================================================================
-//  6. TODO — INSTRUCCIONES Y SU AUDITORÍA  (schema app)  ⬜ TU ENTREGABLE
+//  6. INSTRUCCIONES Y SU AUDITORÍA  (schema app) — DEFINIDA
+//  DDL al final de sql/05_ddl_app.sql. Justificación en docs/MODELO.md (sección 1).
 // ============================================================================
 //  Requisitos funcionales que el modelo debe soportar:
 //
@@ -334,12 +335,66 @@ Table app.usuario_modulo_permiso {
 //  edita debe apuntar a app.usuario (sección 5, ya entregada).
 // ============================================================================
 
-// Table app.corrida_modelo       { ... }
-// Table app.instruccion          { ... }
-// Table app.???                  { ... }
+Table app.corrida_modelo {
+  id_corrida            bigint       [pk, increment]
+  fecha_hora_ejecucion  timestamptz  [not null, default: `now()`]
+  version_modelo        varchar(40)  [not null]
+  estado                varchar(20)  [not null, default: 'EN_PROCESO', note: 'EN_PROCESO | COMPLETADA | FALLIDA']
+  es_vigente            boolean      [not null, default: false, note: 'Solo puede ser vigente una COMPLETADA']
+  publicada_en          timestamptz
+
+  indexes {
+    (es_vigente) [unique, name: 'ux_corrida_modelo_vigente', note: 'Parcial: WHERE es_vigente. La BD garantiza una sola corrida vigente']
+  }
+  note: 'Una fila por ejecución del modelo de IA. Publicar = app.publicar_corrida(id): en una transacción la vigente pasa a false y la nueva a true.'
+}
+
+Table app.instruccion {
+  id_instruccion        bigint        [pk, increment]
+  id_corrida            bigint        [not null, ref: > app.corrida_modelo.id_corrida]
+  sk_tienda_origen      bigint        [not null, ref: > core.dim_tienda.sk_tienda, note: 'Versión SCD2 vigente al generar (tienda o CEDIS)']
+  sk_tienda_destino     bigint        [not null, ref: > core.dim_tienda.sk_tienda, note: 'CHECK origen <> destino']
+  sk_articulo           bigint        [not null, ref: > core.dim_articulo.sk_articulo, note: 'Versión SCD2 vigente al generar: congela el contexto con el que decidió el modelo']
+  unidades_propuestas   numeric(14,3) [not null, note: 'INMUTABLE (trigger). CHECK > 0']
+  comentario_propuesto  text          [note: 'INMUTABLE (trigger)']
+  unidades_actuales     numeric(14,3) [not null, note: 'Editable. CHECK > 0']
+  comentario_actual     text          [note: 'Editable']
+  estado                varchar(20)   [not null, default: 'PROPUESTA', note: 'PROPUESTA | EDITADA | APROBADA | DESCARTADA | EJECUTADA; transiciones validadas por trigger']
+  fue_editada           boolean       [not null, default: false, note: 'Lo marca el trigger al cambiar unidades o comentario']
+  creado_en             timestamptz   [not null, default: `now()`]
+  actualizado_en        timestamptz   [not null, default: `now()`]
+
+  indexes {
+    (id_corrida, sk_tienda_origen, sk_tienda_destino, sk_articulo) [unique, name: 'ux_instruccion_corrida']
+    (sk_articulo) [name: 'ix_instruccion_articulo']
+  }
+  note: 'Propuesta de transferencia. Grano: corrida x origen x destino x artículo. La propuesta original vive en columnas inmutables; la edición humana en *_actual(es).'
+}
+
+Table app.instruccion_auditoria {
+  id_auditoria    bigint       [pk, increment]
+  id_instruccion  bigint       [not null, ref: > app.instruccion.id_instruccion]
+  campo           varchar(40)  [not null, note: 'unidades_actuales | comentario_actual | estado']
+  valor_anterior  text
+  valor_nuevo     text
+  id_usuario      bigint       [not null, ref: > app.usuario.id_usuario, note: 'Llega por SET LOCAL app.id_usuario; sin él el UPDATE falla']
+  fecha_hora      timestamptz  [not null, default: `now()`]
+
+  indexes {
+    (id_instruccion, fecha_hora)
+    (fecha_hora)
+  }
+  note: 'Auditoría POR CAMPO: una fila por atributo editable que cambió. La escribe un trigger AFTER UPDATE, así ninguna aplicación se la salta.'
+}
+
+// View app.vw_instruccion_desviacion — grano: instrucción. unidades_propuestas
+// vs unidades_actuales, delta absoluto y %, comentario_cambiado, última edición.
+// Base del indicador de confianza en el modelo.
 
 // ============================================================================
-//  7. TODO — CAPA DE CONSUMO PARA KPIs  (schema analytics)  ⬜ TU ENTREGABLE
+//  7. CAPA DE CONSUMO PARA KPIs  (schema analytics) — DEFINIDA
+//  DDL en sql/06_analytics.sql. Justificación en docs/MODELO.md (sección 2);
+//  fórmulas de los KPIs en docs/KPIS.md.
 // ============================================================================
 //  Los KPIs del módulo son: ventas mensuales, costo de inventario, margen,
 //  rotación, GMROI y stockouts.
@@ -366,4 +421,92 @@ Table app.usuario_modulo_permiso {
 //  sacrificas. Documenta cada KPI en docs/KPIS.md.
 // ============================================================================
 
-// Table analytics.??? { ... }
+// Principio: MVs a grano fino (mes x tienda x artículo, por código natural)
+// con SOLO componentes aditivos. Las razones (margen %, rotación, GMROI, tasa
+// de stockout) se calculan al consultar: SUM(numerador) / SUM(denominador).
+// DBML no tiene vistas: se modelan como Table con el tipo en la nota.
+
+Table analytics.vw_dim_tienda_actual {
+  codigo_tienda           varchar(20)  [pk, note: 'Llave natural; una fila por tienda']
+  nombre_tienda           varchar(150)
+  departamento            varchar(60)
+  region                  varchar(60)
+  formato                 varchar(30)
+  es_centro_distribucion  boolean
+  activa_modelo           boolean
+  note: 'VIEW sobre core.dim_tienda WHERE es_vigente. Grano: codigo_tienda. Atributos de filtro con la jerarquía ACTUAL. KPIs: filtros de región y formato de todos.'
+}
+
+Table analytics.vw_dim_articulo_actual {
+  codigo_articulo     varchar(30)  [pk, note: 'Llave natural; una fila por artículo']
+  descripcion         varchar(200)
+  codigo_categoria    varchar(10)
+  categoria           varchar(60)
+  subcategoria        varchar(60)
+  marca               varchar(60)
+  en_modelo           boolean
+  activo              boolean
+  note: 'VIEW sobre core.dim_articulo WHERE es_vigente. Grano: codigo_articulo. Atributos de filtro con la jerarquía ACTUAL. KPIs: filtros de categoría y subcategoría de todos.'
+}
+
+Table analytics.mv_ventas_mes {
+  mes                 date          [not null, note: 'Primer día del mes de negocio (sk_fecha de la venta)']
+  codigo_tienda       varchar(20)   [not null, ref: > analytics.vw_dim_tienda_actual.codigo_tienda]
+  codigo_articulo     varchar(30)   [not null, ref: > analytics.vw_dim_articulo_actual.codigo_articulo]
+  lineas              bigint        [not null]
+  unidades            numeric       [not null]
+  venta_neta          numeric       [not null]
+  costo_venta         numeric       [note: 'Costo de la fila del hecho = versión SCD2 vigente al momento de la venta; si falta, costo_estandar de esa versión']
+  margen              numeric       [note: 'venta_neta - costo_venta']
+
+  indexes {
+    (mes, codigo_tienda, codigo_articulo) [unique, name: 'ux_mv_ventas_mes_grano', note: 'Habilita REFRESH CONCURRENTLY']
+    (mes) [name: 'ix_mv_ventas_mes_mes']
+  }
+  note: 'MATERIALIZED VIEW. Grano: mes x tienda x artículo. Solo ventas CONFIRMADAS. KPIs: ventas mensuales, margen; numeradores de rotación y GMROI. Refresco: analytics.refrescar_kpis().'
+}
+
+Table analytics.mv_inventario_mes {
+  mes                       date      [not null]
+  codigo_tienda             varchar(20) [not null, ref: > analytics.vw_dim_tienda_actual.codigo_tienda]
+  codigo_articulo           varchar(30) [not null, ref: > analytics.vw_dim_articulo_actual.codigo_articulo]
+  unidades_inventario_acum  numeric   [note: 'Suma diaria de unidades disponibles (negativas = 0)']
+  costo_inventario_acum     numeric   [note: 'Suma diaria de unidades x costo del snapshot']
+  dias_observados           bigint    [not null, note: 'Días con existencia informada']
+  dias_stockout             bigint    [not null, note: 'Días con existencia <= 0']
+  dias_periodo              bigint    [not null, note: 'Días con snapshot en el mes (global). Atributo del MES: agregar con MAX, nunca SUM']
+
+  indexes {
+    (mes, codigo_tienda, codigo_articulo) [unique, name: 'ux_mv_inventario_mes_grano', note: 'Habilita REFRESH CONCURRENTLY']
+    (mes) [name: 'ix_mv_inventario_mes_mes']
+  }
+  note: 'MATERIALIZED VIEW sobre core.fct_inventario_diario. Grano: mes x tienda x artículo. KPIs: costo de inventario, stockouts; denominadores de rotación y GMROI (inventario promedio = SUM(costo_inventario_acum) / días del periodo). Refresco: analytics.refrescar_kpis().'
+}
+
+Table analytics.vw_kpi_base {
+  mes                       date
+  codigo_tienda             varchar(20)
+  codigo_articulo           varchar(30)
+  region                    varchar(60)
+  formato                   varchar(30)
+  departamento              varchar(60)
+  activa_modelo             boolean
+  categoria                 varchar(60)
+  subcategoria              varchar(60)
+  marca                     varchar(60)
+  en_modelo                 boolean
+  unidades_vendidas         numeric
+  venta_neta                numeric
+  costo_venta               numeric
+  margen                    numeric
+  costo_inventario_acum     numeric
+  unidades_inventario_acum  numeric
+  dias_observados           bigint
+  dias_stockout             bigint
+  dias_periodo              bigint    [note: 'NULL en filas sin inventario']
+  note: 'VIEW: mv_ventas_mes FULL OUTER JOIN mv_inventario_mes por (mes, tienda, artículo) + dims actuales. Grano: mes x tienda x artículo. Fuente única del dashboard: solo componentes aditivos y atributos de filtro. KPIs: los 6.'
+}
+
+// Function analytics.refrescar_kpis(): REFRESH MATERIALIZED VIEW CONCURRENTLY
+// de ambas MVs. La invoca la orquestación tras cada corte de ventas y cada
+// cierre de inventario.

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS etl.ejecucion (
     flujo             VARCHAR(80)  NOT NULL,
     parametros        JSONB,
     estado            VARCHAR(20)  NOT NULL
-                      CHECK (estado IN ('EN_CURSO', 'EXITO', 'FALLO')),
+                      CHECK (estado IN ('EN_CURSO', 'EXITO', 'DEGRADADA', 'FALLO')),
     filas_leidas      INTEGER      NOT NULL DEFAULT 0,
     filas_cargadas    INTEGER      NOT NULL DEFAULT 0,
     filas_rechazadas  INTEGER      NOT NULL DEFAULT 0,
@@ -46,6 +46,23 @@ CREATE TABLE IF NOT EXISTS etl.archivo_procesado (
     filas           INTEGER,
     procesado_en    TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT ux_archivo_procesado UNIQUE (flujo, nombre_archivo)
+);
+
+-- Control de completitud de los snapshots de inventario intradía. El cierre
+-- diario solo toma snapshots con es_completo = TRUE.
+CREATE TABLE IF NOT EXISTS etl.snapshot_inventario (
+    fecha                 DATE         NOT NULL,
+    hora                  TIME         NOT NULL,
+    filas                 INTEGER      NOT NULL,
+    filas_esperadas       INTEGER      NOT NULL,
+    filas_faltantes       INTEGER      NOT NULL,
+    duplicados_removidos  INTEGER      NOT NULL DEFAULT 0,
+    es_completo           BOOLEAN      NOT NULL,
+    id_ejecucion          BIGINT       REFERENCES etl.ejecucion (id_ejecucion),
+    registrado_en         TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT pk_snapshot_inventario PRIMARY KEY (fecha, hora),
+    CONSTRAINT ck_snapshot_inventario_filas
+        CHECK (filas >= 0 AND filas_esperadas >= 0 AND filas_faltantes >= 0)
 );
 
 -- ---------------------------------------------------------------- raw
